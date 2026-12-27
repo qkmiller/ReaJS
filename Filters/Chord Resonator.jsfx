@@ -1,0 +1,203 @@
+// @version 1.0
+// @author qkmiller
+// @changelog Initial release
+
+desc:Chord Resonator (SP-404 MKII style)
+
+// Tuned feedback comb filters, one per chord note.
+// Controls follow the Resonator effect on the Roland SP-404 MKII.
+// This is an independent approximation, not Roland's algorithm.
+
+slider1:48<0,127,1>Root (MIDI note, 48 = C3)
+slider2:50<0,100,1>Bright
+slider3:70<0,99,1>Feedback (%)
+slider4:10<0,15,1{Root,Oct,UpDn,P5,m3,m5,m7,m7oct,m9,m11,M3,M5,M7,M7oct,M9,M11}>Chord
+slider5:50<0,100,1>Panning (stereo spread)
+slider6:0<0,100,1>Env Mod
+slider7:50<0,100,1>Dry/Wet (%)
+slider8:0<-24,24,0.1>Wet level (dB)
+slider9:0<0,1,1{Off,On}>MIDI notes set Root
+
+in_pin:Left input
+in_pin:Right input
+out_pin:Left output
+out_pin:Right output
+
+@init
+ext_noinit = 1;
+
+MAXV = 6;       // notes per chord
+SIZE = 32768;   // delay buffer per comb
+NC = 2*MAXV;    // combs: 6 left, then 6 right
+
+buf   = 0;              // delay lines
+len   = buf + NC*SIZE;  // whole-sample delay (0 = never used)
+apc   = len + NC;       // allpass coefficient (fine tuning)
+apx   = apc + NC;       // allpass last input
+apy   = apx + NC;       // allpass last output
+lp    = apy + NC;       // damping filter state
+fbg   = lp + NC;        // feedback gain
+ing   = fbg + NC;       // input gain
+per   = ing + NC;       // period in samples
+panl  = per + NC;
+panr  = panl + MAXV;
+on    = panr + MAXV;    // is this note in the chord?
+dmp   = on + MAXV;      // damping per comb
+chd   = dmp + NC;       // chord table: count, then intervals
+memset(0, 0, chd + 16*7);
+
+wpos = 0;
+tick = 0;
+env = 0;
+midiroot = -1;
+last_srate = srate;
+
+function ch(i, n, a, b, c, d, e, f) local(p) (
+  p = chd + i*7;
+  p[0]=n; p[1]=a; p[2]=b; p[3]=c; p[4]=d; p[5]=e; p[6]=f;
+);
+ch(0,  1,   0, 0, 0,  0,  0,  0);  // Root
+ch(1,  2,   0,12, 0,  0,  0,  0);  // Oct
+ch(2,  3, -12, 0,12,  0,  0,  0);  // UpDn
+ch(3,  2,   0, 7, 0,  0,  0,  0);  // P5
+ch(4,  2,   0, 3, 0,  0,  0,  0);  // m3
+ch(5,  3,   0, 3, 7,  0,  0,  0);  // m5
+ch(6,  4,   0, 3, 7, 10,  0,  0);  // m7
+ch(7,  5,   0, 3, 7, 10, 12,  0);  // m7oct
+ch(8,  5,   0, 3, 7, 10, 14,  0);  // m9
+ch(9,  6,   0, 3, 7, 10, 14, 17);  // m11
+ch(10, 2,   0, 4, 0,  0,  0,  0);  // M3
+ch(11, 3,   0, 4, 7,  0,  0,  0);  // M5
+ch(12, 4,   0, 4, 7, 11,  0,  0);  // M7
+ch(13, 5,   0, 4, 7, 11, 12,  0);  // M7oct
+ch(14, 5,   0, 4, 7, 11, 14,  0);  // M9
+ch(15, 6,   0, 4, 7, 11, 14, 17);  // M11
+
+// Feedback gain for each comb. More feedback = longer ring.
+function set_gains(fb) local(i, t60, g, w, d, mag)
+(
+  t60 = 0.03 * (10/0.03) ^ (fb/99);   // 30 ms to 10 s
+  i = 0;
+  loop(NC,
+    len[i] > 0 ? (
+      w = 2*$pi/per[i];
+      d = dmp[i];
+      mag = (1-d) / sqrt(1 - 2*d*cos(w) + d*d);
+      g = 10 ^ (-3*per[i] / (t60*srate)) / mag; // offset damping loss
+      fbg[i] = min(g, 0.9995);
+      ing[i] = on[i % MAXV] ? sqrt(1 - fbg[i]*fbg[i]) / sqrt(nv) : 0;
+    );
+    i += 1;
+  );
+);
+
+function update() local(p, root, v, c, i, f, w, d, dv, k, n, frac, side)
+(
+  damp = 0.9 * (1 - slider2/100) ^ 1.5;  // Bright: lowpass in the loop
+  p = chd + slider4*7;
+  nv = p[0];
+  root = (slider9 == 1 && midiroot >= 0) ? midiroot : slider1;
+
+  v = 0;
+  loop(MAXV,
+    on[v] = v < nv;
+    side = (v % 2 == 0) ? -1 : 1;
+    side *= (nv > 1) * slider5/100;
+    panl[v] = 1 - max(side, 0);
+    panr[v] = 1 + min(side, 0);
+    on[v] ? (
+      f = 440 * 2 ^ ((root + p[v+1] - 69) / 12);
+      (f > 0.22*srate) ? f = 0.22*srate;
+      w = 2*$pi*f/srate;
+      // high notes get less damping, so they still ring and stay in tune
+      k = (1/(0.97*0.97) - 1) / (2*(1 - cos(w)));
+      dv = min(damp, (2*k + 1 - sqrt(4*k + 1)) / (2*k));
+      // subtract the damping filter's own delay so the note stays in tune
+      d = srate/f - atan2(dv*sin(w), 1 - dv*cos(w)) / w;
+      d = max(2, min(d, SIZE - 4));
+      n = floor(d - 0.5);
+      frac = d - n;
+      c = 0;
+      loop(2,
+        i = c*MAXV + v;
+        len[i] = n;
+        dmp[i] = dv;
+        per[i] = srate/f;
+        apc[i] = sin((1-frac)*w/2) / sin((1+frac)*w/2);
+        c += 1;
+      );
+    );
+    v += 1;
+  );
+  set_gains(slider3);
+);
+
+@slider
+mix = slider7/100;
+wetgain = 10 ^ (slider8/20);
+emod = slider6/100;
+update();
+
+@block
+changed = 0;
+while (midirecv(offs, msg1, msg2, msg3)) (
+  ((msg1 & 0xF0) == 0x90 && msg3 > 0) ? (
+    midiroot = msg2;
+    changed = 1;
+  );
+  midisend(offs, msg1, msg2, msg3);
+);
+srate != last_srate ? ( last_srate = srate; changed = 1; );
+changed ? update();
+
+@sample
+inL = spl0;
+inR = spl1;
+
+// envelope follower: fast attack, 150 ms release
+peak = max(abs(inL), abs(inR));
+peak > env ? env = peak : env = peak + (env - peak) * exp(-1/(0.15*srate));
+
+// Env Mod: louder input pushes Feedback towards maximum
+(emod > 0 && tick == 0) ? set_gains(slider3 + (99 - slider3) * emod * min(env, 1));
+tick = (tick + 1) % 32;
+
+wetL = 0;
+wetR = 0;
+i = 0;
+loop(NC,
+  len[i] > 0 ? (
+    b = buf + i*SIZE;
+    x = b[(wpos - len[i] + SIZE) % SIZE];
+    // allpass for the fractional part of the delay
+    y = apc[i]*x + apx[i] - apc[i]*apy[i];
+    apx[i] = x;
+    apy[i] = y;
+    lp[i] = (1-dmp[i])*y + dmp[i]*lp[i];
+    out = ing[i] * (i < MAXV ? inL : inR) + fbg[i]*lp[i];
+    b[wpos] = out;
+    v = i % MAXV;
+    i < MAXV ? wetL += out*panl[v] : wetR += out*panr[v];
+  );
+  i += 1;
+);
+wpos = (wpos + 1) % SIZE;
+
+// remove DC offset
+dcL = wetL - xL + 0.999*dcL; xL = wetL;
+dcR = wetR - xR + 0.999*dcR; xR = wetR;
+wetL = dcL * wetgain;
+wetR = dcR * wetgain;
+
+// soft limiter on the wet signal, only acts above 0.9
+abs(wetL) > 0.9 ? (
+  o = abs(wetL) - 0.9;
+  wetL = sign(wetL) * (0.9 + 0.1*o/(o+0.1));
+);
+abs(wetR) > 0.9 ? (
+  o = abs(wetR) - 0.9;
+  wetR = sign(wetR) * (0.9 + 0.1*o/(o+0.1));
+);
+
+spl0 = inL*(1-mix) + wetL*mix;
+spl1 = inR*(1-mix) + wetR*mix;

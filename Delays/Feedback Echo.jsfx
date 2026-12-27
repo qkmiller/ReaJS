@@ -1,0 +1,305 @@
+// @version 1.0
+// @author qkmiller
+// @changelog Initial release
+
+desc:Feedback Echo (modeled on Reason's The Echo)
+
+// Independent approximation of the controls and signal flow of The Echo.
+// Every repeat passes through diffusion, filter and drive again.
+
+slider1:0<0,2,1{Normal,Triggered,Roll}>Mode
+slider2:0<0,1,1{Off,On}>Trig (Triggered mode)
+slider3:0<0,100,0.1>Roll (Roll mode)
+
+slider5:0<0,1,1{Off,On}>Sync to tempo
+slider6:300<1,1000,1>Time (ms, Sync off)
+slider7:9<0,13,1{1/128,1/64,1/32,1/16T,1/16,1/8T,1/16D,1/8,1/4T,1/8D,1/4,1/2T,1/4D,1/2}>Time (Sync on)
+slider8:0<0,1000,1>Offset R delay (ms, Sync off)
+slider9:0<0,13,1{None,1/64,1/32,1/16T,1/16,1/8T,1/16D,1/8,1/4T,1/8D,1/4,1/2T,1/4D,1/2}>Offset R delay (Sync on)
+slider10:0<0,1,1{Off,On}>Keep Pitch
+slider11:0<0,1,1{Off,On}>Ping-Pong
+slider12:100<-100,100,1>Ping-Pong Pan
+
+slider14:55<0,150,1>Feedback (%)
+slider15:0<-100,100,1>Feedback Offset R (%)
+slider16:0<0,1,1{Off,On}>Diffusion
+slider17:50<0,100,1>Diffusion Amount
+slider18:40<0,100,1>Diffusion Spread
+
+slider20:35<0,100,1>Drive
+slider21:3<0,3,1{LIM,OVDR,DIST,TUBE}>Drive Type
+slider22:1<0,1,1{Off,On}>Filter
+slider23:50<0,100,0.1>Filter Freq
+slider24:20<0,100,1>Filter Reso
+
+slider26:0<-100,100,1>Mod Env
+slider27:10<0,100,1>Wobble
+slider28:0.8<0.05,10,0.01>LFO Rate (Hz)
+slider29:0<0,100,1>LFO Amount
+
+slider31:35<0,100,1>Dry/Wet (%)
+slider32:0<0,100,1>Ducking
+
+in_pin:Left input
+in_pin:Right input
+out_pin:Left output
+out_pin:Right output
+
+@init
+SIZE = ceil(srate*4) + 16;
+APS  = ceil(srate*0.1) + 16;
+
+bufL = 0;
+bufR = bufL + SIZE;
+offb = bufR + SIZE;       // output delay for Offset R
+apb  = offb + SIZE;       // 6 diffusion allpasses
+beats  = apb + 6*APS;     // note lengths in quarter notes
+apw    = beats + 14;
+aplen  = apw + 6;
+memset(0, 0, aplen + 6);
+
+i = 0;
+function add(x) ( beats[i] = x; i += 1; );
+add(1/32); add(1/16); add(1/8); add(1/6); add(1/4); add(1/3); add(3/8);
+add(1/2);  add(2/3);  add(3/4); add(1);   add(4/3); add(3/2); add(2);
+
+wpos = 0;
+started = 0;
+dcur = 0; dold = 0; xf = 1;
+env = 0; duckenv = 0; bend = 0;
+lfoph = 0;
+wob = 0; wobt = 0; wobc = 0;
+liml.gr = 1; limr.gr = 1;
+
+// smoothing coefficients
+function tc(sec) ( 1 - exp(-1/(sec*srate)) );
+c_time = tc(0.15);
+c_gate = tc(0.003);
+c_atk  = tc(0.003);
+c_rel  = tc(0.25);
+c_bend = tc(0.08);
+c_wob  = tc(0.12);
+c_lim  = tc(0.08);
+gate = 1; roll = 0;
+ext_tail_size = -1;
+
+// 4-point interpolated read, d samples behind the write position
+function tap(b, d) local(p, i, f, a, b0, c, e, c1, c2, c3)
+(
+  d = max(3, min(d, SIZE-4));
+  p = wpos - d + SIZE;
+  i = floor(p); f = p - i;
+  a  = b[(i-1) % SIZE];
+  b0 = b[i % SIZE];
+  c  = b[(i+1) % SIZE];
+  e  = b[(i+2) % SIZE];
+  c1 = 0.5*(c - a);
+  c2 = a - 2.5*b0 + 2*c - 0.5*e;
+  c3 = 0.5*(e - a) + 1.5*(b0 - c);
+  ((c3*f + c2)*f + c1)*f + b0;
+);
+
+function allpass(n, x) local(b, p, z, y)
+(
+  b = apb + n*APS;
+  p = apw[n];
+  z = b[p];
+  y = z - 0.6*x;
+  b[p] = x + 0.6*y;
+  apw[n] = (p + 1) % aplen[n];
+  y;
+);
+
+// resonant bandpass with unity gain at the centre frequency
+function bandpass(x) instance(ic1, ic2) local(v1, v3)
+(
+  v3 = x - ic2;
+  v1 = a1*ic1 + a2*v3;
+  v3 = ic2 + a2*ic1 + a3*v3;
+  ic1 = 2*v1 - ic1;
+  ic2 = 2*v3 - ic2;
+  v1 * damp_k;
+);
+
+function soft(x) ( x / sqrt(1 + x*x) );
+
+// small signals pass at unity gain; Drive lowers the clipping ceiling
+function shape(x) local(g, y)
+(
+  type == 1 ? soft(x*drv) / drv :
+  type == 2 ? (
+    g = drv*2;
+    y = x*g;
+    y / sqrt(sqrt(1 + y*y*y*y)) / g;
+  ) :
+  (soft(x*drv + 0.4) - tube0) * tube_norm / drv;
+);
+
+function limit(x) instance(gr) local(want)
+(
+  want = abs(x*drv) > 1 ? 1/abs(x*drv) : 1;
+  want < gr ? gr = want : gr += (want - gr)*c_lim;
+  x*gr;
+);
+
+function dcblock(x) instance(x1, y1)
+(
+  y1 = x - x1 + dc_r*y1;
+  x1 = x;
+  y1;
+);
+
+@slider
+mode = slider1;
+fb = slider14/100;
+fboff = slider15/100;
+diff_on = slider16;
+diff_amt = slider17/100;
+spread = slider18/100;
+drv = 10 ^ (slider20/100 * 24/20);
+type = slider21;
+makeup = sqrt(drv);
+tube0 = 0.4 / sqrt(1.16);
+tube_norm = 1.16 ^ 1.5;
+
+fc = min(60 * 200 ^ (slider23/100), 0.45*srate);   // 60 Hz to 12 kHz
+q = 0.5 * 20 ^ (slider24/100);                     // Q 0.5 to 10
+damp_k = 1/q;
+g = tan($pi*fc/srate);
+a1 = 1 / (1 + g*(g + damp_k));
+a2 = g*a1;
+a3 = g*a2;
+
+dc_r = 1 - 2*$pi*10/srate;
+mix = slider31/100;
+duck = slider32/100;
+width = abs(slider12)/100;
+
+// diffusion allpass lengths, slightly different per channel
+n = 0;
+loop(6,
+  ms = (n < 3 ? (n == 0 ? 7.1 : n == 1 ? 11.3 : 17.9)
+              : (n == 3 ? 7.9 : n == 4 ? 12.7 : 19.3));
+  newlen = floor(ms * (0.25 + 3*spread) * 0.001 * srate) + 1;
+  newlen = min(newlen, APS - 1);
+  aplen[n] != newlen ? ( aplen[n] = newlen; apw[n] %= newlen; );
+  n += 1;
+);
+
+@block
+spb = 60 / max(tempo, 30);
+tms = slider5 ? beats[slider7]*spb : slider6/1000;
+dtarget = max(3, min(tms, 3.9) * srate);
+ofs = slider5 ? (slider9 > 0 ? beats[slider9]*spb : 0) : slider8/1000;
+ofs_s = floor(min(ofs, 3.9) * srate);
+!started ? ( dcur = dtarget; started = 1; );
+
+@sample
+inL = spl0;
+inR = spl1;
+
+// mode handling
+gate_t = mode == 1 ? slider2 : 1;
+roll_t = mode == 2 ? slider3/100 : 0;
+gate += (gate_t - gate)*c_gate;
+roll += (roll_t - roll)*c_gate;
+send = gate * (1 - roll);
+
+// delay time: crossfade (Keep Pitch) or glide like tape
+slider10 ? (
+  (xf >= 1 && abs(dtarget - dcur) > 0.5) ? ( dold = dcur; dcur = dtarget; xf = 0; );
+) : (
+  dcur += (dtarget - dcur)*c_time;
+  xf = 1;
+);
+
+// modulation: all of it moves the read point, so it bends pitch
+level = max(abs(inL), abs(inR));
+env += (level - env) * (level > env ? c_atk : c_rel);
+bend += (min(env, 1) - bend)*c_bend;
+wobc <= 0 ? ( wobt = rand(2) - 1; wobc = floor(srate*(0.08 + rand(0.2))); );
+wobc -= 1;
+wob += (wobt - wob)*c_wob;
+lfoph += 2*$pi*slider28/srate;
+lfoph > 2*$pi ? lfoph -= 2*$pi;
+
+envofs = -(slider26/100) * bend * 0.012*srate;
+wobofs = (slider27/100) * wob * 0.004*srate;
+depth  = (slider29/100) ^ 2 * 0.012*srate;
+modL = envofs + wobofs + depth*sin(lfoph);
+modR = envofs + wobofs + depth*cos(lfoph);
+
+yL = tap(bufL, dcur + modL);
+yR = tap(bufR, dcur + modR);
+xf < 1 ? (
+  yL = yL*xf + tap(bufL, dold + modL)*(1 - xf);
+  yR = yR*xf + tap(bufR, dold + modR)*(1 - xf);
+  xf += 1/(0.03*srate);
+);
+
+// processing inside the loop, so it builds up with each repeat
+diff_on ? (
+  dL = allpass(2, allpass(1, allpass(0, yL)));
+  dR = allpass(5, allpass(4, allpass(3, yR)));
+  yL += (dL - yL)*diff_amt;
+  yR += (dR - yR)*diff_amt;
+);
+slider22 ? (
+  yL = fl.bandpass(yL);
+  yR = fr.bandpass(yR);
+);
+type == 0 ? (
+  yL = liml.limit(yL);
+  yR = limr.limit(yR);
+) : (
+  yL = shape(yL);
+  yR = shape(yR);
+);
+yL = hpl.dcblock(yL);
+yR = hpr.dcblock(yR);
+
+// feedback
+fbL = fb + roll*(max(fb, 1) - fb);
+fbR = max(0, min(fb + fboff, 1.5));
+fbR += roll*(max(fbR, 1) - fbR);
+
+slider11 ? (
+  // input enters one side, repeats swap sides
+  mono = 0.5*(inL + inR)*send;
+  first = slider12 >= 0;
+  bufL[wpos] = (first ? mono : 0) + fbR*yR;
+  bufR[wpos] = (first ? 0 : mono) + fbL*yL;
+  wL = yL*(1 + width)*0.5 + yR*(1 - width)*0.5;
+  wR = yR*(1 + width)*0.5 + yL*(1 - width)*0.5;
+) : (
+  bufL[wpos] = inL*send + fbL*yL;
+  bufR[wpos] = inR*send + fbR*yR;
+  wL = yL;
+  wR = yR;
+);
+
+// Offset R: delays the right output only
+offb[wpos] = wR;
+wR = offb[(wpos - ofs_s + SIZE) % SIZE];
+wpos = (wpos + 1) % SIZE;
+
+wL *= makeup;
+wR *= makeup;
+
+// ducking
+duckenv += (level - duckenv) * (level > duckenv ? c_atk : c_rel);
+dg = 1 - duck*min(duckenv*4, 1);
+wL *= dg;
+wR *= dg;
+
+mode == 1 ? (
+  wL += inL*(1 - gate);
+  wR += inR*(1 - gate);
+);
+mode == 2 ? (
+  wL = inL*(1 - roll) + wL*roll;
+  wR = inR*(1 - roll) + wR*roll;
+);
+
+spl0 = inL*(1 - mix) + wL*mix;
+spl1 = inR*(1 - mix) + wR*mix;
